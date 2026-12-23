@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,14 +19,14 @@ import (
 	"github.com/Masterminds/semver"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/log"
-	"github.com/huin/goupnp/dcps/internetgateway1"
+	"github.com/huin/goupnp"
 	"github.com/huin/goupnp/dcps/internetgateway2"
 	"github.com/pion/mdns/v2"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 )
 
-const VERSION = "1.7.0"
+const VERSION = "1.8.0"
 
 type GitHubRelease struct {
 	TagName string `json:"tag_name"`
@@ -37,33 +38,34 @@ func startMDNS(localIP, name string) error {
 		return fmt.Errorf("invalid IP: %s", localIP)
 	}
 
-	addr4, err := net.ResolveUDPAddr("udp4", mdns.DefaultAddressIPv4)
-	if err != nil {
-		return err
+	var conn4 *ipv4.PacketConn
+	var conn6 *ipv6.PacketConn
+
+	l4, err4 := listenMulticast("udp4", mdns.DefaultAddressIPv4)
+	if err4 == nil {
+		conn4 = ipv4.NewPacketConn(l4)
 	}
-	addr6, err := net.ResolveUDPAddr("udp6", mdns.DefaultAddressIPv6)
-	if err != nil {
-		return err
+	l6, err6 := listenMulticast("udp6", mdns.DefaultAddressIPv6)
+	if err6 == nil {
+		conn6 = ipv6.NewPacketConn(l6)
+	}
+	if err4 != nil && err6 != nil {
+		return err4
 	}
 
-	l4, err := net.ListenUDP("udp4", addr4)
-	if err != nil {
-		return err
-	}
-	l6, err := net.ListenUDP("udp6", addr6)
-	if err != nil {
-		return err
-	}
-
-	_, err = mdns.Server(ipv4.NewPacketConn(l4), ipv6.NewPacketConn(l6), &mdns.Config{
-		LocalNames: []string{name + ".local"},
+	_, err := mdns.Server(conn4, conn6, &mdns.Config{
+		LocalNames:   []string{name + ".local"},
+		LocalAddress: ip,
 	})
-	if err != nil {
-		return err
-	}
+	return err
+}
 
-	logger.Infof("mDNS broadcast started: %s.local [%s]", name, localIP)
-	return nil
+func listenMulticast(network, address string) (*net.UDPConn, error) {
+	addr, err := net.ResolveUDPAddr(network, address)
+	if err != nil {
+		return nil, err
+	}
+	return net.ListenUDP(network, addr)
 }
 
 func getLatestVersion() (string, error) {
@@ -118,54 +120,29 @@ var logger = log.NewWithOptions(os.Stderr, log.Options{
 func parseArgs(args []string, protocol string) ([]Mapping, error) {
 	var mappings []Mapping
 	for _, arg := range args {
-		var localPort, remotePort int
-		var localIP string
-		parts := strings.Split(arg, "~")
-		switch len(parts) {
-		case 1:
-			if strings.Contains(parts[0], ":") {
-				var parts2 = strings.Split(parts[0], ":")
-				localIP = parts2[0]
-				p, err := strconv.Atoi(parts2[1])
-				if err != nil {
-					return nil, fmt.Errorf("invalid port: %s", arg)
-				}
-				localPort = p
-				remotePort = p
-			} else {
-				p, err := strconv.Atoi(parts[0])
-				if err != nil {
-					return nil, fmt.Errorf("invalid port: %s", arg)
-				}
-				localIP = getLocalIP()
-				localPort = p
-				remotePort = p
-			}
-		case 2:
-			if strings.Contains(parts[0], ":") {
-				var parts2 = strings.Split(parts[0], ":")
-				localIP = parts2[0]
-				lp, err := strconv.Atoi(parts2[1])
-				if err != nil {
-					return nil, fmt.Errorf("invalid port mapping: %s", arg)
-				}
-				localPort = lp
-			} else {
-				lp, err := strconv.Atoi(parts[0])
-				if err != nil {
-					return nil, fmt.Errorf("invalid port mapping: %s", arg)
-				}
-				localIP = getLocalIP()
-				localPort = lp
-			}
+		local, remote, hasRemote := strings.Cut(arg, "~")
 
-			rp, err2 := strconv.Atoi(parts[1])
-			if err2 != nil {
-				return nil, fmt.Errorf("invalid port mapping: %s", arg)
+		localIP := ""
+		if strings.Contains(local, ":") {
+			host, port, err := net.SplitHostPort(local)
+			if err != nil {
+				return nil, fmt.Errorf("invalid address: %s", arg)
 			}
-			remotePort = rp
-		default:
-			return nil, fmt.Errorf("invalid format: %s", arg)
+			localIP, local = host, port
+		} else {
+			localIP = getLocalIP()
+		}
+		if !hasRemote {
+			remote = local
+		}
+
+		localPort, err := strconv.Atoi(local)
+		if err != nil {
+			return nil, fmt.Errorf("invalid port: %s", arg)
+		}
+		remotePort, err := strconv.Atoi(remote)
+		if err != nil {
+			return nil, fmt.Errorf("invalid port: %s", arg)
 		}
 
 		if !isValidPort(localPort) {
@@ -296,12 +273,17 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, `Usage:
   PortUP <tcp|udp|cleanup> <port mapping> [<port mapping> ...] [--json]
   PortUP <tcp|udp> auto [count] [--json]
+  PortUP punch [tcp|udp] <port|ip:port> [--json]
+  PortUP connect <link> [--json]
 
 Flags:
   --json                     Machine-readable JSON events on stdout, JSON logs on stderr
+  --broker <url>             MQTT broker for punch
+  --stun <host:port,...>     STUN servers for punch and connect
 
 Description:
   Forward local ports to remote ports over TCP or UDP.
+  Or share a port directly with other PortUP users using hole punching, without UPnP.
 
 Port Mapping Formats:
   <port>                     Forward local port to the same remote port
@@ -320,6 +302,9 @@ Examples:
   PortUP tcp auto
   PortUP tcp auto 2
   PortUP udp auto --json
+  PortUP punch 8080
+  PortUP punch udp 5000
+  PortUP connect mqtts://broker.emqx.io:8883/<code>
   `)
 }
 
@@ -330,64 +315,77 @@ type Client interface {
 	AddPortMapping(string, uint16, string, uint16, string, bool, string, uint32) error
 }
 
-type wrappedClient struct {
-	raw any
+type gatewayClient interface {
+	Client
+	GetServiceClient() *goupnp.ServiceClient
 }
 
-func (w *wrappedClient) GetExternalIPAddress() (string, error) {
-	switch c := w.raw.(type) {
-	case *internetgateway2.WANIPConnection2:
-		return c.GetExternalIPAddress()
-	case *internetgateway2.WANIPConnection1:
-		return c.GetExternalIPAddress()
-	case *internetgateway1.WANIPConnection1:
-		return c.GetExternalIPAddress()
-	default:
-		return "", fmt.Errorf("unsupported client type")
-	}
+type gateway struct {
+	Client
+	name string
 }
 
-func (w *wrappedClient) GetGenericPortMappingEntry(port uint16) (string, uint16, string, uint16, string, bool, string, uint32, error) {
-	switch c := w.raw.(type) {
-	case *internetgateway2.WANIPConnection2:
-		return c.GetGenericPortMappingEntry(port)
-	case *internetgateway2.WANIPConnection1:
-		return c.GetGenericPortMappingEntry(port)
-	case *internetgateway1.WANIPConnection1:
-		return c.GetGenericPortMappingEntry(port)
-	default:
-		return "", 0, "", 0, "", false, "", 0, fmt.Errorf("unsupported client type")
+func findGateways[T gatewayClient](service string, find func() ([]T, []error, error)) []gateway {
+	clients, errs, err := find()
+	if err != nil {
+		errs = append(errs, err)
 	}
+	if len(clients) == 0 {
+		for _, err := range errs {
+			logger.Infof("Discovery error: %v", err)
+		}
+	}
+
+	var gateways []gateway
+	for _, c := range clients {
+		igd := "IGDv1"
+		if root := c.GetServiceClient().RootDevice; root != nil && strings.HasSuffix(root.Device.DeviceType, ":2") {
+			igd = "IGDv2"
+		}
+		gateways = append(gateways, gateway{Client: c, name: igd + ", " + service})
+	}
+	return gateways
 }
 
-func (w *wrappedClient) DeletePortMapping(externalIPAddress string, externalPort uint16, protocol string) error {
-	switch c := w.raw.(type) {
-	case *internetgateway2.WANIPConnection2:
-		return c.DeletePortMapping(externalIPAddress, externalPort, protocol)
-	case *internetgateway2.WANIPConnection1:
-		return c.DeletePortMapping(externalIPAddress, externalPort, protocol)
-	case *internetgateway1.WANIPConnection1:
-		return c.DeletePortMapping(externalIPAddress, externalPort, protocol)
-	default:
-		return fmt.Errorf("unsupported client type")
+func discoverGateway() (gateway, bool) {
+	finders := []func() []gateway{
+		func() []gateway {
+			return findGateways("WANIPConnection2", internetgateway2.NewWANIPConnection2Clients)
+		},
+		func() []gateway {
+			return findGateways("WANIPConnection1", internetgateway2.NewWANIPConnection1Clients)
+		},
+		func() []gateway {
+			return findGateways("WANPPPConnection1", internetgateway2.NewWANPPPConnection1Clients)
+		},
 	}
+
+	var fallback []gateway
+	for _, find := range finders {
+		for _, g := range find() {
+			if ip, err := g.GetExternalIPAddress(); err == nil && isUsableIP(ip) {
+				return g, true
+			}
+			fallback = append(fallback, g)
+		}
+	}
+	if len(fallback) == 0 {
+		return gateway{}, false
+	}
+	return fallback[0], true
 }
 
-func (w *wrappedClient) AddPortMapping(NewRemoteHost string, NewExternalPort uint16, NewProtocol string, NewInternalPort uint16, NewInternalClient string, NewEnabled bool, NewPortMappingDescription string, NewLeaseDuration uint32) error {
-	switch c := w.raw.(type) {
-	case *internetgateway2.WANIPConnection2:
-		return c.AddPortMapping(NewRemoteHost, NewExternalPort, NewProtocol, NewInternalPort, NewInternalClient, NewEnabled, NewPortMappingDescription, NewLeaseDuration)
-	case *internetgateway2.WANIPConnection1:
-		return c.AddPortMapping(NewRemoteHost, NewExternalPort, NewProtocol, NewInternalPort, NewInternalClient, NewEnabled, NewPortMappingDescription, NewLeaseDuration)
-	case *internetgateway1.WANIPConnection1:
-		return c.AddPortMapping(NewRemoteHost, NewExternalPort, NewProtocol, NewInternalPort, NewInternalClient, NewEnabled, NewPortMappingDescription, NewLeaseDuration)
-	default:
-		return fmt.Errorf("unsupported client type")
-	}
+func isUsableIP(ipStr string) bool {
+	ip := net.ParseIP(ipStr)
+	return ip != nil && !ip.IsUnspecified()
 }
 
 func getPublicIP() string {
-	client := &http.Client{Timeout: 5 * time.Second}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
 
 	resp, err := client.Get("https://www.cloudflare.com/cdn-cgi/trace")
 	if err != nil {
@@ -578,6 +576,11 @@ func main() {
 		fail("Missing command.")
 	}
 
+	if command := strings.ToLower(args[1]); command == "punch" || command == "connect" {
+		runPunch(command, args[2:])
+		return
+	}
+
 	if strings.ToLower(args[1]) == "mdns" {
 		if len(args) < 3 {
 			printUsage()
@@ -617,31 +620,36 @@ func main() {
 			entries = append(entries, mdnsEntry{IP: ip, Name: name})
 		}
 
+		var started []mdnsEntry
 		for _, entry := range entries {
 			err := startMDNS(entry.IP, entry.Name)
 			if err != nil {
 				logger.Warnf("Failed to start mDNS for %s.local (%s): %v", entry.Name, entry.IP, err)
 			} else {
 				logger.Infof("Started mDNS for %s.local [%s]", entry.Name, entry.IP)
+				started = append(started, entry)
 			}
+		}
+		if len(started) == 0 || (jsonOut && len(started) != len(entries)) {
+			fail("Failed to start mDNS.")
 		}
 
 		if jsonOut {
 			out := readyOut{Event: "mdns_ready"}
-			for _, entry := range entries {
+			for _, entry := range started {
 				out.MDNS = append(out.MDNS, mdnsOut{Name: entry.Name + ".local", IP: entry.IP})
 			}
 			printJSON(out)
 		} else {
 			printLogo()
 			fmt.Println("mDNS registrations:")
-			for _, entry := range entries {
+			for _, entry := range started {
 				fmt.Printf("  %s%s.local%s -> %s%s%s\n", purple, entry.Name, reset, cyan, entry.IP, reset)
 			}
 		}
 
 		sigs := make(chan os.Signal, 1)
-		signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGKILL)
+		signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 		<-sigs
 
 		logger.Info("Caught shutdown signal. Exiting mDNS mode.")
@@ -686,49 +694,21 @@ func main() {
 		fail("%v", err)
 	}
 
-	var TempClient any
-
 	logger.Info("Discovering UPnP gateway...")
-	devices2, errs, err := internetgateway2.NewWANIPConnection2Clients()
-	if len(devices2) == 0 {
-		for _, err := range errs {
-			logger.Infof("Discovery error: %v", err)
-		}
-		devices, errs, _ := internetgateway2.NewWANIPConnection1Clients()
-		if len(devices) == 0 {
-			for _, err := range errs {
-				logger.Infof("Discovery error: %v", err)
-			}
-			devicesIG1, errs, _ := internetgateway1.NewWANIPConnection1Clients()
-			if len(devicesIG1) == 0 {
-				for _, err := range errs {
-					logger.Infof("Discovery error: %v", err)
-				}
-				fail("No UPnP gateway found. Please make sure UPnP is enabled on your router.")
-			} else {
-				logger.Info("UPnP gateway found. IGDv1")
-				TempClient = devicesIG1[0]
-			}
-		} else {
-			logger.Info("UPnP gateway found. IGDv2, WANIPConnection1")
-			TempClient = devices[0]
-		}
-	} else {
-		logger.Info("UPnP gateway found. IGDv2, WANIPConnection2")
-		TempClient = devices2[0]
+	client, found := discoverGateway()
+	if !found {
+		fail("No UPnP gateway found. Please make sure UPnP is enabled on your router.")
 	}
-
-	client := &wrappedClient{raw: TempClient}
+	logger.Infof("UPnP gateway found. %s", client.name)
 
 	addedMappings := []Mapping{}
-	publicIP, _ := client.GetExternalIPAddress()
-
-	if getPublicIP() != publicIP {
-		logger.Warnf("Public IP mismatch: %s != %s, Likely Double NAT, PortUP may not work.", getPublicIP(), publicIP)
-	}
-
-	if publicIP == "0.0.0.0" {
-		logger.Warn("Public IP is 0.0.0.0, UPnP may be disabled/misconfigured, PortUP may not work.")
+	publicIP, err := client.GetExternalIPAddress()
+	if err != nil {
+		logger.Warnf("Failed to get public IP from the router: %v", err)
+	} else if !isUsableIP(publicIP) {
+		logger.Warnf("Router reported public IP %q, UPnP may be disabled/misconfigured, PortUP may not work.", publicIP)
+	} else if realIP := getPublicIP(); realIP != "" && realIP != publicIP {
+		logger.Warnf("Public IP mismatch: %s != %s, Likely Double NAT, PortUP may not work.", realIP, publicIP)
 	}
 
 	if protocol == "cleanup" {
@@ -815,7 +795,7 @@ func main() {
 	}
 
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGKILL)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	<-sigs
 
 	logger.Info("Caught shutdown signal. Cleaning up port mappings...")

@@ -17,6 +17,7 @@
 - ✅ Supports **TCP** and **UDP** port forwarding
 - ✅ Add **multiple port mappings** at once
 - ✅ Supports **IGDv2** and **IGDv1**
+- ✅ **Hole punching** for when there is no UPnP
 - ✅ Friendly **console output** with colorized formatting
 
 ---
@@ -125,9 +126,37 @@ PortUP mdns 192.168.1.50~service
 
 > registers service.local for 192.168.1.50
 
+## 🥊 Hole punching mode!
+
+no UPnP? share a port directly with someone else who has PortUP!
+
+```bash
+PortUP punch 8080
+```
+
+> shares local TCP port 8080 and prints a link
+
+```bash
+PortUP punch udp 5000
+```
+
+> same, but for UDP
+
+```bash
+PortUP connect <link>
+```
+
+> opens the shared port on a random local port
+
+```bash
+PortUP punch 8080 --broker mqtts://example.com:8883 --stun stun.example.com:3478
+```
+
+> uses your own broker and STUN server
+
 ## ⚠️ Requirements
 
-- A router that supports **UPnP** and has it enabled.
+- A router that supports **UPnP** and has it enabled, or no strict NAT for hole punching.
 
 ---
 
@@ -136,6 +165,8 @@ PortUP mdns 192.168.1.50~service
 - [charmbracelet/log](https://github.com/charmbracelet/log) — for beautiful logging
 - [huin/goupnp](https://github.com/huin/goupnp) — for UPnP
 - [pion/mdns](https://github.com/pion/mdns) — for mDNS
+- [quic-go/quic-go](https://github.com/quic-go/quic-go) — for QUIC
+- [eclipse/paho.mqtt.golang](https://github.com/eclipse/paho.mqtt.golang) — for MQTT
 
 ---
 
