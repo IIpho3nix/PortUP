@@ -154,6 +154,12 @@ PortUP punch 8080 --broker mqtts://example.com:8883 --stun stun.example.com:3478
 
 > uses your own broker and STUN server
 
+```bash
+PortUP connect <link> --force
+```
+
+> tries to get through a strict NAT on one side, can also be used with `punch`
+
 ## ⚠️ Requirements
 
 - A router that supports **UPnP** and has it enabled, or no strict NAT for hole punching.

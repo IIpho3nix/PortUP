@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -22,7 +23,7 @@ const (
 	maxSessions     = 64
 	maxFlows        = 1024
 	hostFlowIdle    = 3 * time.Minute
-	dialTimeout     = 10 * time.Second
+	dialTimeout     = 5 * time.Second
 )
 
 type hostSession struct {
@@ -40,11 +41,13 @@ type hostPeer struct {
 
 type PunchHost struct {
 	protocol string
+	force    bool
 	target   string
 	keys     Keys
 	fp       []byte
 	sock     *Socket
 	sig      *Signaler
+	tls      *tls.Config
 
 	mu       sync.Mutex
 	endpoint Endpoint
@@ -82,6 +85,7 @@ func runPunchHost(ctx context.Context, opts punchOptions, protocol, target strin
 
 	h := &PunchHost{
 		protocol: protocol,
+		force:    opts.force,
 		target:   target,
 		keys:     keys,
 		fp:       fp,
@@ -95,7 +99,8 @@ func runPunchHost(ctx context.Context, opts punchOptions, protocol, target strin
 	}
 	defer h.sock.close()
 
-	listener, err := h.sock.tr.Listen(hostTLS(cert, h.allowed), quicConfig())
+	h.tls = hostTLS(cert, h.allowed)
+	listener, err := h.sock.tr.Listen(h.tls, quicConfig())
 	if err != nil {
 		return err
 	}
@@ -212,34 +217,83 @@ func (h *PunchHost) onOffer(ctx context.Context, data []byte) {
 			delete(h.sessions, id)
 		}
 	}
-	s, known := h.sessions[offer.Session]
-	if !known {
-		if len(h.sessions) >= maxSessions {
-			h.mu.Unlock()
-			logger.Warn("Too many clients connecting at once.")
-			return
-		}
-		sctx, done := context.WithTimeout(ctx, punchTimeout)
-		s = &hostSession{
-			offer:   offer,
-			addrs:   usableAddrs(offer.Addrs),
-			created: time.Now(),
-			done:    done,
-			answer: Answer{
-				Session:     offer.Session,
-				Addrs:       h.endpoint.Addrs,
-				Fingerprint: h.fp,
-				Strict:      h.endpoint.Strict,
-				Protocol:    h.protocol,
-			},
-		}
-		h.sessions[offer.Session] = s
-		go h.punch(sctx, s)
+	if s, known := h.sessions[offer.Session]; known {
+		h.mu.Unlock()
+		h.answer(s)
+		return
 	}
+	if len(h.sessions) >= maxSessions {
+		h.mu.Unlock()
+		logger.Warn("Too many clients connecting at once.")
+		return
+	}
+	sctx, done := context.WithTimeout(ctx, punchTimeout)
+	s := &hostSession{
+		offer:   offer,
+		addrs:   usableAddrs(offer.Addrs),
+		created: time.Now(),
+		done:    done,
+		answer: Answer{
+			Session:     offer.Session,
+			Addrs:       h.endpoint.Addrs,
+			Fingerprint: h.fp,
+			Strict:      h.endpoint.Strict,
+			Protocol:    h.protocol,
+			Force:       h.force || offer.Force,
+		},
+	}
+	h.sessions[offer.Session] = s
 	h.mu.Unlock()
 
-	if err := h.sig.send(h.keys.clientTopic(topicID(offer.Client)), s.answer); err != nil {
+	go h.punch(sctx, s)
+	if s.answer.Force && offer.Strict != s.answer.Strict {
+		if offer.Strict {
+			go spray(sctx, h.sock, offer.Session, publicV4(offer.Addrs))
+		} else {
+			go h.runSwarm(sctx, s)
+		}
+	}
+	h.answer(s)
+}
+
+func (h *PunchHost) answer(s *hostSession) {
+	if err := h.sig.send(h.keys.clientTopic(topicID(s.offer.Client)), s.answer); err != nil {
 		logger.Warnf("Failed to answer a client: %v", err)
+	}
+}
+
+func (h *PunchHost) runSwarm(ctx context.Context, s *hostSession) {
+	sw := openSwarm(h.keys, roleHost, s.offer.Session)
+	defer sw.close()
+	go sw.ping(ctx, publicV4(s.offer.Addrs))
+	for promoted := 0; promoted < maxPromoted; {
+		select {
+		case <-ctx.Done():
+			return
+		case hit := <-sw.hits:
+			if hit.conn.detached {
+				continue
+			}
+			promoted++
+			sock := sw.detach(hit.conn, h.onPunch)
+			listener, err := sock.tr.Listen(h.tls, quicConfig())
+			if err != nil {
+				sock.close()
+				continue
+			}
+			sock.sendPunch(punchPong, s.offer.Session, hit.from)
+			go h.acceptOne(sock, listener)
+		}
+	}
+	<-ctx.Done()
+}
+
+func (h *PunchHost) acceptOne(sock *Socket, l *quic.Listener) {
+	defer sock.close()
+	ctx, cancel := context.WithTimeout(context.Background(), punchTimeout)
+	defer cancel()
+	if conn, err := l.Accept(ctx); err == nil {
+		h.serve(conn)
 	}
 }
 

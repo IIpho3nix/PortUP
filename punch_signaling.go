@@ -36,6 +36,7 @@ type Offer struct {
 	Addrs       []netip.AddrPort `json:"addrs"`
 	Fingerprint []byte           `json:"fingerprint"`
 	Strict      bool             `json:"strict"`
+	Force       bool             `json:"force,omitempty"`
 }
 
 type Answer struct {
@@ -43,6 +44,7 @@ type Answer struct {
 	Addrs       []netip.AddrPort `json:"addrs"`
 	Fingerprint []byte           `json:"fingerprint"`
 	Strict      bool             `json:"strict"`
+	Force       bool             `json:"force,omitempty"`
 	Protocol    string           `json:"protocol"`
 }
 

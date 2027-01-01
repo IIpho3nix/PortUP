@@ -26,7 +26,7 @@ import (
 	"golang.org/x/net/ipv6"
 )
 
-const VERSION = "1.8.0"
+const VERSION = "1.9.0"
 
 type GitHubRelease struct {
 	TagName string `json:"tag_name"`
@@ -280,6 +280,7 @@ Flags:
   --json                     Machine-readable JSON events on stdout, JSON logs on stderr
   --broker <url>             MQTT broker for punch
   --stun <host:port,...>     STUN servers for punch and connect
+  --force                    Try to get through a strict NAT on one side
 
 Description:
   Forward local ports to remote ports over TCP or UDP.

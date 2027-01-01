@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/hmac"
 	"net"
 	"net/netip"
 	"slices"
@@ -13,14 +12,15 @@ import (
 )
 
 const (
-	punchMagic    = 0x10
-	punchSize     = 26
-	punchPing     = 1
-	punchPong     = 2
-	roleHost      = 1
-	roleClient    = 2
-	punchInterval = 200 * time.Millisecond
-	punchTimeout  = 12 * time.Second
+	punchMagic      = 0x10
+	punchSize       = 26
+	punchPing       = 1
+	punchPong       = 2
+	roleHost        = 1
+	roleClient      = 2
+	punchInterval   = 200 * time.Millisecond
+	punchTimeout    = 5 * time.Second
+	hopelessTimeout = 3 * time.Second
 )
 
 type punchFunc func(kind byte, session sessionID, from netip.AddrPort)
@@ -46,6 +46,10 @@ func newSocket(keys Keys, role byte, onPunch punchFunc) (*Socket, error) {
 	if err != nil {
 		return nil, err
 	}
+	return wrapSocket(conn, keys, role, onPunch), nil
+}
+
+func wrapSocket(conn *net.UDPConn, keys Keys, role byte, onPunch punchFunc) *Socket {
 	s := &Socket{
 		conn:    conn,
 		tr:      &quic.Transport{Conn: conn},
@@ -55,7 +59,7 @@ func newSocket(keys Keys, role byte, onPunch punchFunc) (*Socket, error) {
 		stun:    map[stunID]chan stunReply{},
 	}
 	go s.readLoop()
-	return s, nil
+	return s
 }
 
 func (s *Socket) close() {
@@ -94,28 +98,13 @@ func (s *Socket) handle(b []byte, from netip.AddrPort) {
 		return
 	}
 
-	if len(b) != punchSize || b[0] != punchMagic {
-		return
+	if kind, session, ok := s.keys.parsePunch(s.role, b); ok {
+		s.onPunch(kind, session, from)
 	}
-	kind := b[1]
-	var session sessionID
-	copy(session[:], b[2:10])
-	peer := byte(roleHost)
-	if s.role == roleHost {
-		peer = roleClient
-	}
-	if !hmac.Equal(b[10:], s.keys.punchTag(peer, kind, session)) {
-		return
-	}
-	s.onPunch(kind, session, from)
 }
 
 func (s *Socket) sendPunch(kind byte, session sessionID, to netip.AddrPort) {
-	msg := make([]byte, 0, punchSize)
-	msg = append(msg, punchMagic, kind)
-	msg = append(msg, session[:]...)
-	msg = append(msg, s.keys.punchTag(s.role, kind, session)...)
-	s.tr.WriteTo(msg, net.UDPAddrFromAddrPort(to))
+	s.tr.WriteTo(s.keys.punchPacket(s.role, kind, session), net.UDPAddrFromAddrPort(to))
 }
 
 func (s *Socket) gather(ctx context.Context, servers []netip.AddrPort) Endpoint {

@@ -153,3 +153,23 @@ func (k Keys) punchTag(role, kind byte, session sessionID) []byte {
 	mac.Write(session[:])
 	return mac.Sum(nil)[:16]
 }
+
+func (k Keys) punchPacket(role, kind byte, session sessionID) []byte {
+	msg := make([]byte, 0, punchSize)
+	msg = append(msg, punchMagic, kind)
+	msg = append(msg, session[:]...)
+	return append(msg, k.punchTag(role, kind, session)...)
+}
+
+func (k Keys) parsePunch(role byte, b []byte) (byte, sessionID, bool) {
+	var session sessionID
+	if len(b) != punchSize || b[0] != punchMagic {
+		return 0, session, false
+	}
+	copy(session[:], b[2:10])
+	peer := byte(roleHost)
+	if role == roleHost {
+		peer = roleClient
+	}
+	return b[1], session, hmac.Equal(b[10:], k.punchTag(peer, b[1], session))
+}

@@ -39,6 +39,7 @@ type reconnectingOut struct {
 type punchOptions struct {
 	broker string
 	stun   []string
+	force  bool
 }
 
 func parsePunchFlags(args []string) (punchOptions, []string, error) {
@@ -48,6 +49,10 @@ func parsePunchFlags(args []string) (punchOptions, []string, error) {
 	}
 	var rest []string
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--force" {
+			opts.force = true
+			continue
+		}
 		name, value, hasValue := strings.Cut(args[i], "=")
 		if !strings.HasPrefix(name, "--") {
 			rest = append(rest, args[i])

@@ -17,7 +17,7 @@ import (
 
 const (
 	offerInterval  = 2 * time.Second
-	offerTimeout   = 15 * time.Second
+	offerTimeout   = 8 * time.Second
 	firstAttempts  = 2
 	maxBackoff     = 30 * time.Second
 	tunnelWait     = 20 * time.Second
@@ -27,29 +27,34 @@ const (
 var errNoAnswer = errors.New("host did not respond")
 
 type punchError struct {
-	local, remote bool
+	local, remote, hopeless bool
 }
 
 func (e punchError) Error() string {
 	msg := "hole punching failed"
+	hint := ""
+	if e.hopeless {
+		hint = ", try --force"
+	}
 	switch {
 	case e.local && e.remote:
 		return msg + ", strict NAT on both sides"
 	case e.local:
-		return msg + ", strict NAT on this side"
+		return msg + ", strict NAT on this side" + hint
 	case e.remote:
-		return msg + ", strict NAT on the host side"
+		return msg + ", strict NAT on the host side" + hint
 	}
 	return msg
 }
 
 type PunchClient struct {
-	stun []string
-	keys Keys
-	id   sessionID
-	cert tls.Certificate
-	fp   []byte
-	sig  *Signaler
+	stun  []string
+	force bool
+	keys  Keys
+	id    sessionID
+	cert  tls.Certificate
+	fp    []byte
+	sig   *Signaler
 
 	mu      sync.Mutex
 	session sessionID
@@ -126,7 +131,7 @@ func runPunchClient(ctx context.Context, opts punchOptions, raw string) error {
 		return err
 	}
 
-	c := &PunchClient{stun: opts.stun, answers: make(chan Answer, 1)}
+	c := &PunchClient{stun: opts.stun, force: opts.force, answers: make(chan Answer, 1)}
 	c.tunnel.set(nil)
 	copy(c.id[:], randomBytes(len(c.id)))
 	if c.keys, err = deriveKeys(secret); err != nil {
@@ -155,7 +160,8 @@ func runPunchClient(ctx context.Context, opts punchOptions, raw string) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if errors.Is(err, errNoAnswer) || i == firstAttempts {
+		var pe punchError
+		if errors.Is(err, errNoAnswer) || errors.As(err, &pe) && pe.hopeless || i == firstAttempts {
 			return err
 		}
 	}
@@ -297,10 +303,14 @@ func (c *PunchClient) attempt(ctx context.Context) (*tunnel, error) {
 	}
 	close(created)
 
+	active := sock
 	ok := false
 	defer func() {
-		if !ok {
+		if !ok || active != sock {
 			sock.close()
+		}
+		if !ok && active != sock {
+			active.close()
 		}
 	}()
 
@@ -311,27 +321,52 @@ func (c *PunchClient) attempt(ctx context.Context) (*tunnel, error) {
 		Addrs:       endpoint.Addrs,
 		Fingerprint: c.fp,
 		Strict:      endpoint.Strict,
+		Force:       c.force,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	addr, err := punchHost(ctx, sock, session, usableAddrs(answer.Addrs), reached, heard)
+	force := (c.force || answer.Force) && endpoint.Strict != answer.Strict
+	hopeless := !force && (endpoint.Strict || answer.Strict)
+	timeout := punchTimeout
+	if hopeless {
+		timeout = hopelessTimeout
+	}
+	pctx, stop := context.WithTimeout(ctx, timeout)
+	defer stop()
+
+	var sw *swarm
+	var hits chan swarmHit
+	if force && endpoint.Strict {
+		sw = openSwarm(c.keys, roleClient, session)
+		defer sw.close()
+		hits = sw.hits
+		go sw.ping(pctx, publicV4(answer.Addrs))
+	} else if force {
+		go spray(pctx, sock, session, publicV4(answer.Addrs))
+	}
+	hit, addr, err := punchHost(pctx, sock, session, usableAddrs(answer.Addrs), reached, heard, sw, hits)
+	stop()
 	if errors.Is(err, context.DeadlineExceeded) {
-		return nil, punchError{local: endpoint.Strict, remote: answer.Strict}
+		return nil, punchError{local: endpoint.Strict, remote: answer.Strict, hopeless: hopeless}
 	}
 	if err != nil {
 		return nil, err
 	}
 
+	if hit != nil {
+		active = sw.detach(hit, func(byte, sessionID, netip.AddrPort) {})
+	}
+
 	dctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
-	conn, err := sock.tr.Dial(dctx, net.UDPAddrFromAddrPort(addr), clientTLS(c.cert, answer.Fingerprint), quicConfig())
+	conn, err := active.tr.Dial(dctx, net.UDPAddrFromAddrPort(addr), clientTLS(c.cert, answer.Fingerprint), quicConfig())
 	if err != nil {
 		return nil, fmt.Errorf("handshake failed: %w", err)
 	}
 	ok = true
-	return &tunnel{conn: conn, sock: sock, answer: answer}, nil
+	return &tunnel{conn: conn, sock: active, answer: answer}, nil
 }
 
 func (c *PunchClient) negotiate(ctx context.Context, offer Offer) (Answer, error) {
@@ -359,9 +394,7 @@ func (c *PunchClient) negotiate(ctx context.Context, offer Offer) (Answer, error
 	}
 }
 
-func punchHost(ctx context.Context, sock *Socket, session sessionID, addrs []netip.AddrPort, reached, heard <-chan netip.AddrPort) (netip.AddrPort, error) {
-	ctx, cancel := context.WithTimeout(ctx, punchTimeout)
-	defer cancel()
+func punchHost(ctx context.Context, sock *Socket, session sessionID, addrs []netip.AddrPort, reached, heard <-chan netip.AddrPort, sw *swarm, hits <-chan swarmHit) (*swarmConn, netip.AddrPort, error) {
 	tick := time.NewTicker(punchInterval)
 	defer tick.Stop()
 
@@ -377,14 +410,19 @@ func punchHost(ctx context.Context, sock *Socket, session sessionID, addrs []net
 		for {
 			select {
 			case a := <-reached:
-				return a, nil
+				return nil, a, nil
+			case hit := <-hits:
+				if hit.kind == punchPong {
+					return hit.conn, hit.from, nil
+				}
+				sw.reply(hit, punchPong, punchPing)
 			case a := <-heard:
 				if !targets[a] && len(targets) < 2*maxCandidates {
 					targets[a] = true
 					sock.sendPunch(punchPing, session, a)
 				}
 			case <-ctx.Done():
-				return netip.AddrPort{}, ctx.Err()
+				return nil, netip.AddrPort{}, ctx.Err()
 			case <-tick.C:
 				break wait
 			}
